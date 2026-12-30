@@ -587,6 +587,48 @@ std::string SearchAlbumId(const FlacTags& tags, const std::wstring& probe, bool*
     addWant(tags.title);
     addWant(tags.alt_title);
 
+    const std::string wantAlbum = NormalizeTitle(tags.album);
+    const std::string wantArtist = NormalizeTitle(tags.artist);
+    // 从文件名「歌手 - 歌名」提取完整歌手串(标签 ARTIST 常常只写主艺人,合演歌手只在文件名里,
+    // 例如标签 ARTIST=HoneyWorks,文件名是「HoneyWorks、早見沙織 - 可愛くてごめん」)
+    std::string fileArtist;
+    if (!probe.empty()) {
+        std::string fname = Narrow(probe);
+        const size_t sl = fname.find_last_of("\\/");
+        if (sl != std::string::npos) fname = fname.substr(sl + 1);
+        const size_t dot = fname.rfind('.');
+        if (dot != std::string::npos) fname = fname.substr(0, dot);
+        const size_t sep = fname.find(" - ");
+        if (sep != std::string::npos && sep > 0) fileArtist = NormalizeTitle(fname.substr(0, sep));
+    }
+    const std::string rawTitleLow = Lower(tags.title);
+
+    // 候选打分:在歌名命中的前提下,综合专辑名、完整歌手(含文件名里的合唱艺人)和原始歌名挑最贴合的版本,
+    // 避免同一首歌有多个翻唱/专辑收录版时盲目拿第 1 条导致封面对不上。
+    auto scoreChunk = [&](const std::string& chunk, const std::string& sn) -> int {
+        int score = 0;
+        std::string al, sg;
+        JsonGetString(chunk, "album_name", al);
+        JsonGetString(chunk, "singername", sg);
+        const std::string na = NormalizeTitle(al);
+        const std::string ns = NormalizeTitle(sg);
+
+        if (!wantAlbum.empty() && !na.empty()) {
+            if (na == wantAlbum) score += 100;
+            else if (na.find(wantAlbum) != std::string::npos || wantAlbum.find(na) != std::string::npos) score += 40;
+        }
+        if (!fileArtist.empty() && !ns.empty()) {
+            if (ns == fileArtist) score += 80;
+            else if (ns.find(fileArtist) != std::string::npos || fileArtist.find(ns) != std::string::npos) score += 35;
+        }
+        if (!wantArtist.empty() && !ns.empty()) {
+            if (ns == wantArtist) score += 40;
+            else if (ns.find(wantArtist) != std::string::npos || wantArtist.find(ns) != std::string::npos) score += 20;
+        }
+        if (!rawTitleLow.empty() && Lower(sn) == rawTitleLow) score += 30;
+        return score;
+    };
+
     for (const std::string& kwRaw : keywords) {
         std::string body;
         if (!Http("http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=" + UrlEncode(kwRaw) +
@@ -627,45 +669,65 @@ std::string SearchAlbumId(const FlacTags& tags, const std::wstring& probe, bool*
                 }
             }
         }
-        // 三阶段:歌名规范化全等(版本不同但封面通常一致)
-        for (const auto& chunk : chunks) {
-            std::string sn;
-            if (!JsonGetString(chunk, "songname", sn)) continue;
-            const std::string a = NormalizeTitle(sn);
-            if (a.empty()) continue;
-            if (std::find(wants.begin(), wants.end(), a) == wants.end()) continue;
-            std::string id;
-            JsonGetString(chunk, "album_id", id);
-            if (!id.empty()) {
+        // 三阶段:歌名规范化全等 —— 在全部命中的候选里按专辑名 + 歌手 + 原标题择优
+        {
+            std::string bestId;
+            int bestScore = -1;
+            for (const auto& chunk : chunks) {
+                std::string sn;
+                if (!JsonGetString(chunk, "songname", sn)) continue;
+                const std::string a = NormalizeTitle(sn);
+                if (a.empty()) continue;
+                if (std::find(wants.begin(), wants.end(), a) == wants.end()) continue;
+                std::string id;
+                JsonGetString(chunk, "album_id", id);
+                if (id.empty()) continue;
+                const int sc = scoreChunk(chunk, sn);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestId = id;
+                }
+            }
+            if (!bestId.empty()) {
                 if (fuzzyOut) *fuzzyOut = true;
-                return id;
+                return bestId;
             }
         }
         // 四阶段:前缀匹配。「桜色ダイアリー(樱色日记)」多一个译名后缀,
         // 与官方「桜色ダイアリー」只差尾巴;短的一方不短于 3 字符且占比过半才认,避免误伤。
-        for (const auto& chunk : chunks) {
-            std::string sn;
-            if (!JsonGetString(chunk, "songname", sn)) continue;
-            const std::string a = NormalizeTitle(sn);
-            if (a.size() < 3) continue;
-            bool hit = false;
-            for (const std::string& w : wants) {
-                if (w.size() < 3) continue;
-                const bool aPre = (w.size() > a.size() && w.compare(0, a.size(), a) == 0);
-                const bool wPre = (a.size() > w.size() && a.compare(0, w.size(), w) == 0);
-                if (!aPre && !wPre) continue;
-                const size_t shorter = std::min(a.size(), w.size());
-                const size_t longer = std::max(a.size(), w.size());
-                if (shorter * 2 < longer) continue;
-                hit = true;
-                break;
+        {
+            std::string bestId;
+            int bestScore = -1;
+            for (const auto& chunk : chunks) {
+                std::string sn;
+                if (!JsonGetString(chunk, "songname", sn)) continue;
+                const std::string a = NormalizeTitle(sn);
+                if (a.size() < 3) continue;
+                bool hit = false;
+                for (const std::string& w : wants) {
+                    if (w.size() < 3) continue;
+                    const bool aPre = (w.size() > a.size() && w.compare(0, a.size(), a) == 0);
+                    const bool wPre = (a.size() > w.size() && a.compare(0, w.size(), w) == 0);
+                    if (!aPre && !wPre) continue;
+                    const size_t shorter = std::min(a.size(), w.size());
+                    const size_t longer = std::max(a.size(), w.size());
+                    if (shorter * 2 < longer) continue;
+                    hit = true;
+                    break;
+                }
+                if (!hit) continue;
+                std::string id;
+                JsonGetString(chunk, "album_id", id);
+                if (id.empty()) continue;
+                const int sc = scoreChunk(chunk, sn);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestId = id;
+                }
             }
-            if (!hit) continue;
-            std::string id;
-            JsonGetString(chunk, "album_id", id);
-            if (!id.empty()) {
+            if (!bestId.empty()) {
                 if (fuzzyOut) *fuzzyOut = true;
-                return id;
+                return bestId;
             }
         }
         if (lastErr) *lastErr = "无匹配";
