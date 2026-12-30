@@ -566,12 +566,73 @@ Item {
             boundsBehavior: Flickable.StopAtBounds
             readonly property int fontSize: Math.round(Math.max(20, Math.min(36, np.width / 46)))
             property bool following: true
+            readonly property real firstTime: (player.lyricsSynced && player.lyrics.length > 0 && player.lyrics[0].time !== undefined) ? player.lyrics[0].time : 0
+            readonly property bool inPrelude: player.lyricsSynced && firstTime >= 2.5 && player.lyricIndex < 0
+            readonly property real preludeRemain: inPrelude ? Math.max(0, firstTime - player.position) : 0
+            readonly property real preludeProg: inPrelude ? Math.max(0, Math.min(1, (player.position + 0.12) / firstTime)) : 0
+            function fmtCue(sec) {
+                const s = Math.max(0, Math.ceil(sec))
+                return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0")
+            }
+            function dotLevel(prog, remain, dotIdx) {
+                if (remain <= 3.2) {
+                    const elapsed = 3.2 - remain
+                    return Math.max(0, Math.min(1, (elapsed - dotIdx * 1.0) / 0.45))
+                }
+                return Math.max(0, Math.min(1, (prog - dotIdx * 0.28) / 0.36))
+            }
 
             layer.enabled: true
             layer.effect: ShaderEffect {
                 property real fadeTop: 0.16
                 property real fadeBottom: 0.22
                 fragmentShader: "qrc:/shaders/fade.frag.qsb"
+            }
+
+            // 进入歌词前的前奏提示:三个强调色圆点随前奏进度逐个点亮,开唱前 3 秒按 3-2-1 节奏预备
+            header: Item {
+                width: lyricView.width
+                height: lyricView.inPrelude ? 68 : 0
+                opacity: lyricView.inPrelude ? 1 : 0
+                clip: true
+                Behavior on height { NumberAnimation { duration: 420; easing.type: Easing.OutQuint } }
+                Behavior on opacity { OpacityAnimator { duration: 320; easing.type: Easing.OutCubic } }
+
+                Column {
+                    anchors.centerIn: parent
+                    spacing: 10
+                    Row {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        spacing: Math.round(Math.max(9, lyricView.fontSize * 0.36))
+                        Repeater {
+                            model: 3
+                            Rectangle {
+                                readonly property real lv: lyricView.dotLevel(lyricView.preludeProg, lyricView.preludeRemain, index)
+                                readonly property real dotD: Math.round(Math.max(8, lyricView.fontSize * 0.34))
+                                width: dotD
+                                height: dotD
+                                radius: dotD / 2
+                                color: Qt.lighter(Theme.accent, 1.15)
+                                opacity: 0.22 + 0.78 * lv
+                                scale: 0.78 + 0.34 * lv
+                                Behavior on opacity { OpacityAnimator { duration: 180; easing.type: Easing.OutCubic } }
+                                Behavior on scale { ScaleAnimator { duration: 220; easing.type: Easing.OutBack } }
+                            }
+                        }
+                    }
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: lyricView.preludeRemain <= 3.2
+                              ? qsTr("即将开唱")
+                              : qsTr("前奏  %1").arg(lyricView.fmtCue(lyricView.preludeRemain))
+                        color: lyricView.preludeRemain <= 3.2 ? Qt.lighter(Theme.accent, 1.1) : Theme.textTertiary
+                        opacity: lyricView.preludeRemain <= 3.2 ? 0.88 : 0.65
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                        Behavior on color { ColorAnimation { duration: 240 } }
+                    }
+                }
             }
 
             // 让第 idx 句的中心停在视口锚点处的 contentY
@@ -582,7 +643,7 @@ Item {
             function follow(animate) {
                 if (!player.lyricsSynced || !following || !visible || count === 0) return
                 const idx = player.lyricIndex
-                let t = idx < 0 ? -topMargin : targetFor(idx)
+                let t = idx < 0 ? originY - topMargin : targetFor(idx)
                 if (isNaN(t)) { positionViewAtIndex(idx, ListView.Center); t = targetFor(idx) }
                 if (isNaN(t)) return
                 // 夹在可滚动范围内:前几句时列表停在顶端,当前句自己往下走;末尾同理
@@ -628,18 +689,31 @@ Item {
             delegate: Item {
                 id: row
                 width: lyricView.width
-                height: line.implicitHeight + (sub.visible ? sub.implicitHeight + 2 : 0) + 18
+                readonly property real baseH: line.implicitHeight + (sub.visible ? sub.implicitHeight + 2 : 0) + 18
+                readonly property real nextTime: index + 1 < player.lyrics.length ? player.lyrics[index + 1].time : -1
+                readonly property real lineEnd: modelData.time + (modelData.duration > 0 ? modelData.duration : 3)
+                readonly property real interludeGap: nextTime > 0 ? (nextTime - lineEnd) : 0
+                readonly property bool inInterlude: row.current && interludeGap >= 6.0 &&
+                                                    player.position >= lineEnd + 0.5 &&
+                                                    player.position + 0.12 < nextTime
+                readonly property real interludeRemain: inInterlude ? Math.max(0, nextTime - player.position) : 0
+                readonly property real interludeProg: inInterlude
+                    ? Math.max(0, Math.min(1, (player.position - (lineEnd + 0.5)) / Math.max(0.5, interludeGap - 0.5))) : 0
+                height: baseH + interludeCue.height
                 readonly property int dist: Math.abs(index - player.lyricIndex)
                 readonly property bool current: player.lyricsSynced && index === player.lyricIndex
                 readonly property bool sung: player.lyricsSynced && index < player.lyricIndex
                 readonly property string translation: modelData.translation || ""
-                opacity: !player.lyricsSynced ? 0.75 : row.current ? 1 : Math.max(0.14, (row.sung ? 0.42 : 0.5) - (row.dist - 1) * 0.07)
-                Behavior on opacity { OpacityAnimator { duration: 480; easing.type: Easing.OutCubic } }
+                readonly property real baseOpacity: !player.lyricsSynced ? 0.75
+                    : row.current ? 1
+                    : Math.max(0.14, (row.sung ? 0.42 : 0.5) - (row.dist - 1) * 0.07)
+                opacity: rowMouse.containsMouse && !row.current ? Math.max(baseOpacity, 0.78) : baseOpacity
+                Behavior on opacity { OpacityAnimator { duration: 320; easing.type: Easing.OutCubic } }
 
                 Item {
                     id: body
                     width: parent.width
-                    height: parent.height
+                    height: row.baseH
                     // 当前句放大到 1,其余略小;以中心为原点,居中排版下左右对称地缩放
                     scale: row.current || !player.lyricsSynced ? 1 : 0.9
                     Behavior on scale { ScaleAnimator { duration: 620; easing.type: Easing.OutQuint } }
@@ -662,12 +736,34 @@ Item {
                         lineHeight: 1.18
                         Behavior on color { ColorAnimation { duration: 360 } }
 
-                        // 当前句:未唱部分压暗,随演唱进度从左到右点亮 (交界处约 28px 柔和过渡)
+                        // 当前句:未唱部分压暗,随演唱进度从左到右点亮 (有 KRC 逐字时间轴时按字精确推进)
                         layer.enabled: row.current
                         layer.effect: ShaderEffect {
                             readonly property real start: modelData.time
                             readonly property real span: modelData.duration > 0 ? modelData.duration : 3
-                            property real progress: row.current ? Math.max(0, Math.min(1, (player.position + 0.12 - start) / span)) : 0
+                            readonly property var words: modelData.words || []
+                            property real progress: {
+                                if (!row.current) return 0
+                                if (words.length > 0) {
+                                    const ms = Math.round((player.position + 0.08) * 1000)
+                                    let totalChars = 0
+                                    for (let k = 0; k < words.length; ++k) totalChars += Math.max(1, words[k].t.length)
+                                    if (totalChars > 0) {
+                                        let doneChars = 0
+                                        for (let k = 0; k < words.length; ++k) {
+                                            const w = words[k]
+                                            const len = Math.max(1, w.t.length)
+                                            const st = w.s
+                                            const du = Math.max(1, w.d)
+                                            if (ms >= st + du) { doneChars += len; continue }
+                                            if (ms >= st) { doneChars += len * (ms - st) / du; break }
+                                            break
+                                        }
+                                        return Math.max(0, Math.min(1, doneChars / totalChars))
+                                    }
+                                }
+                                return Math.max(0, Math.min(1, (player.position + 0.12 - start) / span))
+                            }
                             property real lines: Math.max(1, line.lineCount)
                             property real soft: 14 / Math.max(1, line.width)
                             property real dim: 0.5
@@ -690,9 +786,41 @@ Item {
                         font.weight: Font.Medium
                     }
                 }
+                // 长间奏提示:本句唱完且距下一句超过 6 秒时展开三点呼吸预备
+                Item {
+                    id: interludeCue
+                    y: row.baseH
+                    width: parent.width
+                    height: row.inInterlude ? 44 : 0
+                    opacity: row.inInterlude ? 1 : 0
+                    clip: true
+                    Behavior on height { NumberAnimation { duration: 360; easing.type: Easing.OutQuint } }
+                    Behavior on opacity { OpacityAnimator { duration: 280; easing.type: Easing.OutCubic } }
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: Math.round(Math.max(8, lyricView.fontSize * 0.32))
+                        Repeater {
+                            model: 3
+                            Rectangle {
+                                readonly property real lv: lyricView.dotLevel(row.interludeProg, row.interludeRemain, index)
+                                readonly property real dotD: Math.round(Math.max(7, lyricView.fontSize * 0.28))
+                                width: dotD
+                                height: dotD
+                                radius: dotD / 2
+                                color: Qt.lighter(Theme.accent, 1.12)
+                                opacity: 0.22 + 0.78 * lv
+                                scale: 0.78 + 0.32 * lv
+                                Behavior on opacity { OpacityAnimator { duration: 180; easing.type: Easing.OutCubic } }
+                                Behavior on scale { ScaleAnimator { duration: 220; easing.type: Easing.OutBack } }
+                            }
+                        }
+                    }
+                }
                 MouseArea {
+                    id: rowMouse
                     anchors.fill: parent
                     enabled: modelData.time >= 0
+                    hoverEnabled: !Theme.scrolling
                     cursorShape: Qt.PointingHandCursor
                     onClicked: { lyricView.following = true; resume.stop(); player.seek(modelData.time) }
                 }

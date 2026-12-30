@@ -169,6 +169,7 @@ signals:
     void autoSaveChanged();
     void playingChanged();
     void toast(const QString& text);
+    void warn(const QString& text);
 
 private:
     void LoadSettings();

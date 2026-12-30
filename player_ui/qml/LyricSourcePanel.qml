@@ -26,7 +26,7 @@ Item {
 
     function open() {
         shown = true
-        query.text = player.lyricQuery()
+        query.text = player.lyricLastQuery.length ? player.lyricLastQuery : player.lyricQuery()
         if (!player.lyricSearching && player.lyricCandidates.length === 0) player.searchLyrics(query.text)
     }
     property int hoverRow: -1  // 截图用:模拟悬停
@@ -63,7 +63,7 @@ Item {
 
     Connections {
         target: player
-        function onLyricSearchChanged() { if (player.lyricPicked >= 0 || player.lyricSearchNote.length) panelRoot.pending = -1 }
+        function onLyricSearchChanged() { if (!player.lyricSearching) panelRoot.pending = -1 }
         function onTrackChanged() { panelRoot.pending = -1; if (panelRoot.shown) query.text = player.lyricQuery() }
     }
 
@@ -177,14 +177,36 @@ Item {
                     anchors.rightMargin: 12
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 3
-                    Text {
+                    Row {
                         width: parent.width
-                        elide: Text.ElideRight
-                        text: panelRoot.hasSource ? panelRoot.src.label : qsTr("还没有歌词")
-                        color: panelRoot.hasSource ? Theme.accent : Theme.textSecondary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: 14
-                        font.weight: Font.DemiBold
+                        spacing: 6
+                        Text {
+                            width: Math.min(implicitWidth, parent.width - (remBadge.visible ? remBadge.width + parent.spacing : 0))
+                            elide: Text.ElideRight
+                            text: panelRoot.hasSource ? panelRoot.src.label : qsTr("还没有歌词")
+                            color: panelRoot.hasSource ? Theme.accent : Theme.textSecondary
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 14
+                            font.weight: Font.DemiBold
+                        }
+                        Rectangle {
+                            id: remBadge
+                            visible: !!(panelRoot.src && panelRoot.src.remembered)
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: remTxt.implicitWidth + 10
+                            height: 17
+                            radius: 8.5
+                            color: Theme.accentAlpha(0.14)
+                            Text {
+                                id: remTxt
+                                anchors.centerIn: parent
+                                text: qsTr("已记住")
+                                color: Theme.accent
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                            }
+                        }
                     }
                     // 说明 + (换成了在线版时) 行内的「换回本地歌词」,和说明同一行同一字号,不另占按钮位
                     Row {
@@ -232,9 +254,12 @@ Item {
                     }
                     Capsule {
                         visible: !!(panelRoot.src && panelRoot.src.savable)
-                        text: qsTr("保存到本地")
+                        text: qsTr("存为 .lrc")
                         filled: true
                         height: 30
+                        HoverHandler {
+                            onHoveredChanged: hovered ? Nav.hint(parent, qsTr("保存到歌曲同目录，供其他播放器共用")) : Nav.unhint(parent)
+                        }
                         onClicked: panelRoot.save()
                     }
                 }
@@ -266,8 +291,8 @@ Item {
                     id: query
                     anchors.left: glass.right
                     anchors.leftMargin: 10
-                    anchors.right: go.left
-                    anchors.rightMargin: 8
+                    anchors.right: clearBtn.visible ? clearBtn.left : go.left
+                    anchors.rightMargin: 6
                     anchors.verticalCenter: parent.verticalCenter
                     color: Theme.text
                     selectionColor: Theme.accentAlpha(0.4)
@@ -282,9 +307,31 @@ Item {
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
                         visible: !query.text.length
-                        text: qsTr("歌名、歌手")
+                        text: qsTr("歌名 - 歌手，或关键词")
                         color: Theme.textTertiary
                         font: query.font
+                    }
+                }
+                IconButton {
+                    id: clearBtn
+                    visible: query.text.length > 0
+                    anchors.right: go.left
+                    anchors.rightMargin: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 24; height: 24
+                    icon: "close"
+                    iconSize: 11
+                    restOpacity: 0.45
+                    tip: query.text !== player.lyricQuery() ? qsTr("恢复默认搜索词") : qsTr("清空")
+                    onClicked: {
+                        const defQ = player.lyricQuery()
+                        if (query.text !== defQ && defQ.length > 0) {
+                            query.text = defQ
+                            player.searchLyrics(defQ)
+                        } else {
+                            query.text = ""
+                            query.forceActiveFocus()
+                        }
                     }
                 }
                 Capsule {
@@ -314,7 +361,7 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     text: player.lyricSearching ? qsTr("正在搜索")
                         : player.lyricSearchNote.length ? player.lyricSearchNote
-                        : player.lyricCandidates.length ? qsTr("找到 %1 份,点一下即可换上").arg(player.lyricCandidates.length)
+                        : player.lyricCandidates.length ? qsTr("找到 %1 份，点选即换用并自动记住").arg(player.lyricCandidates.length)
                         : ""
                     color: Theme.textTertiary
                     font.family: Theme.fontFamily

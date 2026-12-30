@@ -76,6 +76,17 @@ Window {
     // ---------- 歌词数据 ----------
     readonly property var lines: player.lyrics
     readonly property bool synced: player.lyricsSynced && lines.length > 0
+    readonly property real firstTime: (synced && lines[0].time !== undefined) ? lines[0].time : 0
+    readonly property bool inPrelude: synced && player.lyricIndex < 0 && firstTime >= 2.5
+    readonly property real preludeRemain: inPrelude ? Math.max(0, firstTime - player.position) : 0
+    readonly property real preludeProg: inPrelude ? Math.max(0, Math.min(1, (player.position + 0.12) / firstTime)) : 0
+    function preludeDotLevel(dotIdx) {
+        if (preludeRemain <= 3.2) {
+            const elapsed = 3.2 - preludeRemain
+            return Math.max(0, Math.min(1, (elapsed - dotIdx * 1.0) / 0.45))
+        }
+        return Math.max(0, Math.min(1, (preludeProg - dotIdx * 0.28) / 0.36))
+    }
     readonly property int cur: synced ? Math.max(0, player.lyricIndex) : -1
     readonly property var curLine: cur >= 0 && cur < lines.length ? lines[cur] : null
     readonly property string fallback: player.hasTrack ? player.title + (player.artist ? "  —  " + player.artist : "") : "拾羽"
@@ -388,7 +399,7 @@ Window {
             align: lb.align
             text: dl.lineText(lb.idx)
             words: dl.lineWords(lb.idx)
-            active: lb.idx === dl.cur
+            active: lb.idx === dl.cur && !dl.inPrelude
             past: lb.idx < dl.cur
             progress: dl.progressOf(lb.idx)
         }
@@ -398,7 +409,7 @@ Window {
             align: lb.align
             size: dl.transSize
             text: dl.transText(lb.idx)
-            active: lb.idx === dl.cur
+            active: lb.idx === dl.cur && !dl.inPrelude
         }
     }
 
@@ -432,6 +443,33 @@ Window {
             visible: dl.synced && settings.lyricsTwoLine
             align: Text.AlignRight
             idx: dl.botIdx
+        }
+    }
+
+    // ---------- 进入歌词前的前奏三点提示 (紧贴歌词上方,未悬停工具条时显示) ----------
+    Row {
+        id: preludeDots
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: dl.toolbarH - 18
+        spacing: 8
+        opacity: dl.inPrelude && !(dl.hovered && !dl.locked) ? 1 : 0
+        visible: opacity > 0
+        Behavior on opacity { OpacityAnimator { duration: 220; easing.type: Easing.OutCubic } }
+        Repeater {
+            model: 3
+            Rectangle {
+                readonly property real lv: dl.preludeDotLevel(index)
+                width: 8
+                height: 8
+                radius: 4
+                color: dl.sungColor
+                border.width: 1
+                border.color: Qt.rgba(0, 0, 0, 0.55)
+                opacity: 0.28 + 0.72 * lv
+                scale: 0.78 + 0.34 * lv
+                Behavior on opacity { OpacityAnimator { duration: 160 } }
+                Behavior on scale { ScaleAnimator { duration: 200; easing.type: Easing.OutBack } }
+            }
         }
     }
 

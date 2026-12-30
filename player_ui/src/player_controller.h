@@ -120,6 +120,7 @@ class PlayerController : public QObject {
     Q_PROPERTY(bool lyricSearching READ lyricSearching NOTIFY lyricSearchChanged)
     Q_PROPERTY(int lyricPicked READ lyricPicked NOTIFY lyricSearchChanged)
     Q_PROPERTY(QString lyricSearchNote READ lyricSearchNote NOTIFY lyricSearchChanged)
+    Q_PROPERTY(QString lyricLastQuery READ lyricLastQuery NOTIFY lyricSearchChanged)
     // 候选是否带中文翻译 (与 lyricCandidates 下标对应):1 带 / 0 外语但没有 / -1 还不知道或不适用。后台预取后陆续填上
     Q_PROPERTY(QVariantList lyricCandidateTags READ lyricCandidateTags NOTIFY lyricCandidateTagsChanged)
     Q_PROPERTY(QString chainSummary READ chainSummary NOTIFY signalChainChanged)
@@ -212,6 +213,7 @@ public:
     bool lyricSearching() const { return lyricSearching_; }
     int lyricPicked() const { return lyricPicked_; }
     QString lyricSearchNote() const { return lyricSearchNote_; }
+    QString lyricLastQuery() const { return lyricLastQuery_; }
     QVariantList lyricCandidateTags() const { return lyricCandidateTags_; }
     QString chainSummary() const;
 
@@ -278,6 +280,7 @@ signals:
     void lyricSearchChanged();
     void lyricCandidateTagsChanged();
     void lyricIndexChanged();
+    void lyricsSaved(const QString& fileName);
     void devicesChanged();
     void sleepChanged();
     // 定时关闭到点并已暂停 (界面据此提示)
@@ -317,7 +320,8 @@ private:
     void loadKugouLyrics();
     void loadTranslatedLyrics(const QString& localText);
     void applyTranslated(const PreparedLyrics& p, const QString& sourceName);
-    void setLyricSource(const QString& kind, const QString& label, const QString& detail, const QString& path = {});
+    void setLyricSource(const QString& kind, const QString& label, const QString& detail, const QString& path = {}, bool remembered = false);
+    QString currentLyricTrackKey() const;
     void applyLyricsText(const QString& text, bool wholeFileTimeline, const QHash<qint64, qint64>& durations = {},
                          const QHash<qint64, QString>& translations = {},
                          const QHash<qint64, QVariantList>& words = {});
@@ -408,6 +412,7 @@ private:
     bool lyricSearching_ = false;
     int lyricPicked_ = -1;
     QString lyricSearchNote_;
+    QString lyricLastQuery_;
     QString lyricText_;          // 当前显示的歌词 (标准 LRC,含翻译),「保存到本地」写的就是它
     quint64 lyricSearchGen_ = 0; // 每次搜索 / 换歌递增,丢弃过期的搜索结果
     std::vector<lyric_core::LyricCandidate> lyricCandRaw_; // 上一次搜索的原始候选

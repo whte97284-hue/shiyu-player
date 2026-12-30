@@ -89,6 +89,12 @@ bool LyricService::hasLrc(double trackId) const {
     return t && HasLrc(t->file_path);
 }
 
+void LyricService::invalidateCache() {
+    missingCache_ = -1;
+    statesCache_.clear();
+    emit missingCountChanged();
+}
+
 void LyricService::fetchTracks(const QVariantList& ids) {
     if (busy_) return;
     if (SettingsService::Offline()) return;   // 全局断网：不联网找歌词

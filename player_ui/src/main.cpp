@@ -94,7 +94,7 @@ private:
 // 依次调用 QML 根对象上的自动化函数并截图,用于在无显示器环境下检查排版与配色
 // flowDir 非空时改为验证「首次使用」流程:空曲库引导 → 添加文件夹 → 识别进度 → 专辑墙 → 打开专辑点歌播放
 static void RunScreenshots(QQmlApplicationEngine& engine, LibraryService& lib, PlayerController& player, const QString& outDir,
-                           const QString& flowDir) {
+                           const QString& flowDir, bool allowMutateLibrary = false) {
     QDir().mkpath(outDir);
     auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().value(0));
     if (!window) return;
@@ -876,24 +876,36 @@ static void RunScreenshots(QQmlApplicationEngine& engine, LibraryService& lib, P
         if (t) t->findDuplicates();
     }, 400});
     steps->push_back({"22b_dedupe_done", [] {}, 14000});
-    steps->push_back({"23_desktop_lyrics", [&engine, &player] {
-        // 从头播放,给这首写一份短 LRC (测试曲目只有 2 秒);锁定以显示不悬停时的样子
+    auto lrcBackup = std::make_shared<QHash<QString, QByteArray>>();
+    auto lrcCreated = std::make_shared<QStringList>();
+    steps->push_back({"23_desktop_lyrics", [&engine, &player, allowMutateLibrary, lrcBackup, lrcCreated] {
+        // 仅在显式指定隔离测试曲库 (--library) 时才写临时短 LRC,严禁污染用户真实音乐文件夹;
+        // 写入前备份原有同名 .lrc,在 24_desktop_lyrics_off 时完整还原/清理。
         player.playAlbum(0, 0);
-        // 同一目录的每首都写 (曲目很短,截图时可能已经播到后面几首);同时间戳的第二行是翻译
-        const QString path = player.currentPath();
-        const QDir dir = QFileInfo(path).dir();
-        for (const QFileInfo& fi : dir.entryInfoList({"*.flac", "*.mp3", "*.wav"}, QDir::Files)) {
-            QFile f(fi.path() + "/" + fi.completeBaseName() + ".lrc");
-            if (!f.open(QIODevice::WriteOnly)) continue;
-            f.write(QStringLiteral("[00:00.00]風が吹いている\n[00:00.00]风在吹\n[00:00.60]遠くの空へ 届くように\n[00:00.60]愿能传到远方的天空\n"
-                                   "[00:01.20]夢の続きを 歩いていく\n[00:01.20]继续走在梦的路上\n[00:01.90]下一句\n").toUtf8());
-            f.close();
+        if (allowMutateLibrary) {
+            const QString path = player.currentPath();
+            const QDir dir = QFileInfo(path).dir();
+            for (const QFileInfo& fi : dir.entryInfoList({"*.flac", "*.mp3", "*.wav"}, QDir::Files)) {
+                const QString lrcPath = fi.path() + "/" + fi.completeBaseName() + ".lrc";
+                QFile existing(lrcPath);
+                if (existing.exists()) {
+                    if (existing.open(QIODevice::ReadOnly)) lrcBackup->insert(lrcPath, existing.readAll());
+                    existing.close();
+                } else {
+                    lrcCreated->append(lrcPath);
+                }
+                QFile f(lrcPath);
+                if (!f.open(QIODevice::WriteOnly)) continue;
+                f.write(QStringLiteral("[00:00.00]風が吹いている\n[00:00.00]风在吹\n[00:00.60]遠くの空へ 届くように\n[00:00.60]愿能传到远方的天空\n"
+                                       "[00:01.20]夢の続きを 歩いていく\n[00:01.20]继续走在梦的路上\n[00:01.90]下一句\n").toUtf8());
+                f.close();
+            }
         }
         auto* st = qobject_cast<SettingsService*>(engine.rootContext()->contextProperty("settings").value<QObject*>());
         if (st) { st->setLyricsLocked(true); st->setDesktopLyrics(true); }
         player.reloadLyrics();
     }, 1450});
-    steps->push_back({"24_desktop_lyrics_off", [&engine, outDir] {
+    steps->push_back({"24_desktop_lyrics_off", [&engine, outDir, lrcBackup, lrcCreated] {
         // 桌面歌词是独立窗口:单独截下来,垫一张深色和一张浅色底看描边效果
         for (QWindow* w : QGuiApplication::topLevelWindows()) {
             auto* q = qobject_cast<QQuickWindow*>(w);
@@ -911,6 +923,13 @@ static void RunScreenshots(QQmlApplicationEngine& engine, LibraryService& lib, P
             p.end();
             out.save(outDir + "/23b_desktop_lyrics_window.png");
         }
+        for (const QString& p : *lrcCreated) QFile::remove(p);
+        for (auto it = lrcBackup->cbegin(); it != lrcBackup->cend(); ++it) {
+            QFile f(it.key());
+            if (f.open(QIODevice::WriteOnly)) { f.write(it.value()); f.close(); }
+        }
+        lrcCreated->clear();
+        lrcBackup->clear();
         auto* st = qobject_cast<SettingsService*>(engine.rootContext()->contextProperty("settings").value<QObject*>());
         if (st) { st->setDesktopLyrics(false); st->setLyricsLocked(false); }
     }, 600});
@@ -1094,6 +1113,7 @@ int main(int argc, char* argv[]) {
     };
     QObject::connect(&player, &PlayerController::trackChanged, &playlists, recordPlay);
     QObject::connect(&player, &PlayerController::playingChanged, &playlists, recordPlay);
+    QObject::connect(&player, &PlayerController::lyricsSaved, &lyrics, &LyricService::invalidateCache);
     WindowHelper windowHelper;
     FrameDiag frameDiag; // 先于引擎创建、晚于引擎销毁:QML 绑定在退出时还会读它
     // 窗口不可见时释放场景图,可见时重建。
@@ -1168,6 +1188,6 @@ int main(int argc, char* argv[]) {
     if (!libraryArg.isEmpty()) library.addFolder(libraryArg);
     else library.rescan();
 
-    if (!screenshotDir.isEmpty()) RunScreenshots(engine, library, player, screenshotDir, flowArg);
+    if (!screenshotDir.isEmpty()) RunScreenshots(engine, library, player, screenshotDir, flowArg, !libraryArg.isEmpty());
     return app.exec();
 }

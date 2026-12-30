@@ -440,7 +440,9 @@ void OnlineService::SyncPlayingRow() {
 bool OnlineService::Blocked() {
     if (!SettingsService::Offline()) return false;
     SetBusy(false);
-    SetStatus(tr("已关闭联网 · 可在设置里重新打开"));
+    const QString msg = tr("已关闭联网 · 可在设置里重新打开");
+    SetStatus(msg);
+    emit warn(msg);
     return true;
 }
 
@@ -1399,8 +1401,11 @@ void OnlineService::PlayTrack(const Track& t, int src, int row) {
                     emit playingChanged();
                     SetBusy(false);
                     SetProgress(0);
-                    SetStatus(r.message.empty() ? tr("解析失败") : ToQ(r.message));
-                    if (r.need_login) emit toast(tr("需要扫码登录酷狗账号"));
+                    const QString msg = r.message.empty()
+                        ? (r.need_login ? tr("需要扫码登录酷狗账号") : tr("解析失败"))
+                        : ToQ(r.message);
+                    SetStatus(msg);
+                    emit warn(msg);
                 },
                 Qt::QueuedConnection);
             return;
@@ -1456,6 +1461,7 @@ void OnlineService::PlayTrack(const Track& t, int src, int row) {
                 SetStatus(ok ? (save ? tr("播放中 · 后台保存")
                                      : tr("播放中 · 听完即删"))
                              : tr("播放失败，链接可能已过期"));
+                if (!ok) emit warn(tr("播放失败，链接可能已过期"));
             },
             Qt::QueuedConnection);
 
@@ -1524,8 +1530,11 @@ void OnlineService::download(int row) {
                 [this, r]() {
                     SetBusy(false);
                     SetProgress(0);
-                    SetStatus(r.message.empty() ? tr("解析失败") : ToQ(r.message));
-                    if (r.need_login) emit toast(tr("需要扫码登录酷狗账号"));
+                    const QString msg = r.message.empty()
+                        ? (r.need_login ? tr("需要扫码登录酷狗账号") : tr("解析失败"))
+                        : ToQ(r.message);
+                    SetStatus(msg);
+                    emit warn(msg);
                 },
                 Qt::QueuedConnection);
             return;

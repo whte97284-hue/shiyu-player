@@ -71,6 +71,8 @@ public:
     Q_INVOKABLE void cancel();
     // 单个曲目当前有没有同名 .lrc(面板刷新用)
     Q_INVOKABLE bool hasLrc(double trackId) const;
+    // 外部保存了新 .lrc 歌词文件后失效缓存，立即更新缺歌词计数
+    void invalidateCache();
 
 signals:
     void precisionChanged();

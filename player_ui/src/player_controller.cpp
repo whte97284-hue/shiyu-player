@@ -3,6 +3,7 @@
 #include "stream_source.hpp"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QGuiApplication>
 #include <QPointer>
 #include <QSettings>
@@ -1628,6 +1629,7 @@ int TranslationTag(const lyric_core::ParsedLyrics& l) {
 
 // 「用本地歌词」点过的曲目 (按文件路径),不再自动换成在线版;最多记 500 首
 const char* const kKeepLocalKey = "lyrics/keepLocal";
+const char* const kPreferLrcKey = "lyrics/preferLrc";
 bool KeepLocal(const QString& path) { return QSettings().value(kKeepLocalKey).toStringList().contains(path); }
 void SetKeepLocal(const QString& path) {
     QSettings st;
@@ -1637,20 +1639,145 @@ void SetKeepLocal(const QString& path) {
     while (list.size() > 500) list.removeFirst();
     st.setValue(kKeepLocalKey, list);
 }
+void ClearKeepLocal(const QString& path) {
+    if (path.isEmpty()) return;
+    QSettings st;
+    QStringList list = st.value(kKeepLocalKey).toStringList();
+    if (list.removeAll(path) > 0) st.setValue(kKeepLocalKey, list);
+}
+bool PreferLrc(const QString& path) { return !path.isEmpty() && QSettings().value(kPreferLrcKey).toStringList().contains(path); }
+void SetPreferLrc(const QString& path) {
+    if (path.isEmpty()) return;
+    QSettings st;
+    QStringList list = st.value(kPreferLrcKey).toStringList();
+    list.removeAll(path);
+    list.append(path);
+    while (list.size() > 500) list.removeFirst();
+    st.setValue(kPreferLrcKey, list);
+}
+
+// 手动选中的歌词持久化目录:AppLocalDataLocation/lyrics/manual/<sha1>.json
+// 无论是本地歌曲、CUE 分轨还是在线曲目,手动在「歌词来源」里挑中一份后都会自动记住(含逐字时间轴与翻译),
+// 切歌或重启软件再回来不再丢失;点「换回本地歌词」或「保存到本地」后自动清理对应覆盖缓存。
+QString ManualLyricPath(const QString& trackKey) {
+    if (trackKey.isEmpty()) return {};
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + QStringLiteral("/lyrics/manual");
+    const QByteArray hex = QCryptographicHash::hash(trackKey.toUtf8(), QCryptographicHash::Sha1).toHex();
+    return dir + QLatin1Char('/') + QString::fromLatin1(hex) + QStringLiteral(".json");
+}
+
+void SaveManualLyric(const QString& trackKey, const LyricPayload& p, const QString& sourceName, const QString& detail) {
+    const QString path = ManualLyricPath(trackKey);
+    if (path.isEmpty()) return;
+    QDir().mkpath(QFileInfo(path).path());
+    QJsonObject obj;
+    obj[QStringLiteral("version")] = 1;
+    obj[QStringLiteral("source")] = sourceName;
+    obj[QStringLiteral("detail")] = detail;
+    obj[QStringLiteral("lrc")] = p.lrc;
+    obj[QStringLiteral("saved")] = p.saved;
+    QJsonObject durs;
+    for (auto it = p.durations.cbegin(); it != p.durations.cend(); ++it)
+        durs.insert(QString::number(it.key()), static_cast<double>(it.value()));
+    obj[QStringLiteral("durations")] = durs;
+    QJsonObject trans;
+    for (auto it = p.translations.cbegin(); it != p.translations.cend(); ++it)
+        trans.insert(QString::number(it.key()), it.value());
+    obj[QStringLiteral("translations")] = trans;
+    QJsonObject wordsObj;
+    for (auto it = p.words.cbegin(); it != p.words.cend(); ++it) {
+        QJsonArray arr;
+        for (const QVariant& v : it.value()) {
+            const QVariantMap wm = v.toMap();
+            QJsonObject wo;
+            wo[QStringLiteral("t")] = wm.value(QStringLiteral("t")).toString();
+            wo[QStringLiteral("s")] = wm.value(QStringLiteral("s")).toInt();
+            wo[QStringLiteral("d")] = wm.value(QStringLiteral("d")).toInt();
+            arr.append(wo);
+        }
+        wordsObj.insert(QString::number(it.key()), arr);
+    }
+    obj[QStringLiteral("words")] = wordsObj;
+    QSaveFile f(path);
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+        f.commit();
+    }
+}
+
+bool LoadManualLyric(const QString& trackKey, LyricPayload& p, QString& sourceName, QString& detail) {
+    const QString path = ManualLyricPath(trackKey);
+    if (path.isEmpty()) return false;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    const QJsonObject obj = QJsonDocument::fromJson(f.readAll()).object();
+    if (obj.isEmpty()) return false;
+    p.lrc = obj.value(QStringLiteral("lrc")).toString();
+    p.saved = obj.value(QStringLiteral("saved")).toString();
+    if (p.saved.trimmed().isEmpty() && p.lrc.trimmed().isEmpty()) return false;
+    if (p.saved.isEmpty()) p.saved = p.lrc;
+    sourceName = obj.value(QStringLiteral("source")).toString();
+    detail = obj.value(QStringLiteral("detail")).toString();
+    const QJsonObject durs = obj.value(QStringLiteral("durations")).toObject();
+    for (auto it = durs.begin(); it != durs.end(); ++it)
+        p.durations.insert(it.key().toLongLong(), static_cast<qint64>(it.value().toDouble()));
+    const QJsonObject trans = obj.value(QStringLiteral("translations")).toObject();
+    for (auto it = trans.begin(); it != trans.end(); ++it)
+        p.translations.insert(it.key().toLongLong(), it.value().toString());
+    const QJsonObject wordsObj = obj.value(QStringLiteral("words")).toObject();
+    for (auto it = wordsObj.begin(); it != wordsObj.end(); ++it) {
+        QVariantList wl;
+        const QJsonArray arr = it.value().toArray();
+        wl.reserve(arr.size());
+        for (const QJsonValue& v : arr) {
+            const QJsonObject wo = v.toObject();
+            QVariantMap wm;
+            wm[QStringLiteral("t")] = wo.value(QStringLiteral("t")).toString();
+            wm[QStringLiteral("s")] = wo.value(QStringLiteral("s")).toInt();
+            wm[QStringLiteral("d")] = wo.value(QStringLiteral("d")).toInt();
+            wl.append(wm);
+        }
+        p.words.insert(it.key().toLongLong(), wl);
+    }
+    return true;
+}
+
+void ClearManualLyric(const QString& trackKey) {
+    const QString path = ManualLyricPath(trackKey);
+    if (!path.isEmpty() && QFile::exists(path)) QFile::remove(path);
+}
 
 // 搜索代数的跨线程镜像:后台预取看到搜索已作废就停
 std::atomic<quint64> g_searchGen{0};
 } // namespace
 
-void PlayerController::setLyricSource(const QString& kind, const QString& label, const QString& detail, const QString& path) {
+QString PlayerController::currentLyricTrackKey() const {
+    if (current_) {
+        const QString base = QDir::cleanPath(Q(current_->file_path)).toLower();
+        return current_->is_cue_track
+            ? QStringLiteral("cue:%1#%2").arg(base).arg(current_->cue_start_ms)
+            : QStringLiteral("local:%1").arg(base);
+    }
+    if (streaming_) {
+        if (!streamInfo_.id.isEmpty())
+            return QStringLiteral("online:%1:%2").arg(streamInfo_.source).arg(streamInfo_.id);
+        const QString t = streamInfo_.title.trimmed().toLower();
+        const QString a = streamInfo_.artist.trimmed().toLower();
+        if (!t.isEmpty()) return QStringLiteral("online:%1\n%2").arg(t, a);
+    }
+    return {};
+}
+
+void PlayerController::setLyricSource(const QString& kind, const QString& label, const QString& detail, const QString& path, bool remembered) {
     QVariantMap m;
     m[QStringLiteral("kind")] = kind;
     m[QStringLiteral("label")] = label;
     m[QStringLiteral("detail")] = detail;
     m[QStringLiteral("path")] = path;
+    m[QStringLiteral("remembered")] = remembered;
     m[QStringLiteral("savable")] = kind != QLatin1String("file") && kind != QLatin1String("none") && !lyricText_.trimmed().isEmpty() &&
                                    current_ && !current_->is_cue_track;
-    // 自动换成了带翻译的在线版:来源面板里给出「用本地歌词」
+    // 自动换成了带翻译的在线版,或手动覆盖了本地歌词:来源面板里给出「换回本地歌词」
     m[QStringLiteral("local")] = kind == QLatin1String("online") && !lyricLocalText_.isEmpty()
         ? lyricLocalSource_.value(QStringLiteral("label")).toString() : QString();
     if (m == lyricSource_) return;
@@ -1670,6 +1797,7 @@ void PlayerController::loadLyrics() {
     lyricSearching_ = false;
     lyricPicked_ = -1;
     lyricSearchNote_.clear();
+    lyricLastQuery_.clear();
     lyricPrefetch_.clear();
     lyricCandidateTags_.clear();
     lyricLocalText_.clear();
@@ -1699,7 +1827,8 @@ void PlayerController::loadLyrics() {
             AudioTagParser::ParseFile(current_->file_path, m, o);
             return QString::fromStdWString(m.lyrics);
         };
-        const bool embeddedFirst = QSettings().value("player/lyricsSource", 0).toInt() == 1;
+        // 用户通过「保存到本地」明确写过同名 .lrc 时,即使全局设了「内嵌优先」也优先用这份 .lrc
+        const bool embeddedFirst = QSettings().value("player/lyricsSource", 0).toInt() == 1 && !PreferLrc(Q(current_->file_path));
         // 只有 JSON 署名行 (网易云纯 JSON 歌词:只有作词 / 作曲,没有一句正文) 不算有歌词,继续找别的来源
         auto hasBody = [](const QString& t) {
             for (const QString& l : t.split(QRegularExpression(QStringLiteral("[\\r\\n]+")))) {
@@ -1714,8 +1843,33 @@ void PlayerController::loadLyrics() {
         if (!firstWon) text = embeddedFirst ? readLrc() : readEmbedded();
         if (hasBody(text)) kind = firstWon == embeddedFirst ? QStringLiteral("embedded") : QStringLiteral("file");
         else text = hasBody(first) ? first : QString();
+    }
+
+    // 优先应用用户之前在「歌词来源」里手动挑过并记住的歌词(支持本地 / CUE / 在线曲目)
+    LyricPayload manual;
+    QString manualSrc, manualDetail;
+    if (LoadManualLyric(currentLyricTrackKey(), manual, manualSrc, manualDetail)) {
+        if (kind == QLatin1String("file") || kind == QLatin1String("embedded")) {
+            lyricLocalText_ = text;
+            QVariantMap ls;
+            ls[QStringLiteral("kind")] = kind;
+            ls[QStringLiteral("label")] = kind == QLatin1String("file") ? QStringLiteral("同名歌词文件") : QStringLiteral("内嵌歌词");
+            ls[QStringLiteral("detail")] = kind == QLatin1String("file") ? QFileInfo(lrcPath).fileName() : QStringLiteral("写在音频文件的标签里");
+            ls[QStringLiteral("path")] = kind == QLatin1String("file") ? lrcPath : QString();
+            lyricLocalSource_ = ls;
+        }
+        lyricText_ = manual.saved;
+        setLyricSource(QStringLiteral("online"),
+                       manualSrc.isEmpty() ? QStringLiteral("在线歌词") : QStringLiteral("在线 · ") + manualSrc,
+                       manualDetail.isEmpty() ? QStringLiteral("已记住你的选择") : manualDetail,
+                       QString(), true);
+        applyLyricsText(manual.lrc, false, manual.durations, manual.translations, manual.words);
+        return;
+    }
+
+    if (current_) {
         // 两处都只有署名或为空:去酷狗歌词库 / 在线找;找不到时先显示署名行
-        if (!hasBody(text)) { if (text.isEmpty()) text = first; loadKugouLyrics(); }
+        if (kind == QLatin1String("none")) loadKugouLyrics();
     } else if (streaming_) {
         // 在线曲目没有本地文件，但有歌名和歌手 —— 照样去歌词库 / 在线找一次。
         // 以前这里什么都不做，结果就是切到在线曲目时面板还留着上一首的歌词。
@@ -1780,6 +1934,7 @@ void PlayerController::applyTranslated(const PreparedLyrics& p, const QString& s
 void PlayerController::useLocalLyrics() {
     if (!current_ || lyricLocalText_.isEmpty()) return;
     ++lyricsGen_; // 还在路上的后台结果作废
+    ClearManualLyric(currentLyricTrackKey());
     SetKeepLocal(Q(current_->file_path));
     const QString text = lyricLocalText_;
     const QVariantMap src = lyricLocalSource_;
@@ -2006,33 +2161,61 @@ QString PlayerController::lyricQuery() const {
 }
 
 // 歌词搜索:后台依次查各源,全部候选按匹配度排好交给歌词来源面板。
-// 搜索词没改过时按歌名 / 歌手 / 时长结构化查询;改过就把整串当作关键词。两种都不丢候选,由用户挑
+// 搜索词没改过时按歌名 / 歌手 / 时长结构化查询;改过时智能识别「歌名 - 歌手」或末尾歌手名,保留结构化打分
 void PlayerController::searchLyrics(const QString& keyword) {
     // 在线曲目没有曲库条目（current_ 为空），但同样应该能查歌词库 / 在线歌词
     if (!current_ && !streaming_) return;
     const QString kw = keyword.simplified();
     if (kw.isEmpty()) return;
+    lyricLastQuery_ = kw;
+    if (SettingsService::Offline()) {
+        lyricSearching_ = false;
+        lyricSearchNote_ = QStringLiteral("已关闭联网，可在设置中重新打开");
+        emit lyricSearchChanged();
+        return;
+    }
     const quint64 gen = ++lyricSearchGen_;
     lyricSearching_ = true;
     lyricSearchNote_.clear();
     emit lyricSearchChanged();
 
+    const QString curTitle = current_ ? Q(current_->title).trimmed() : streamInfo_.title.trimmed();
+    const QString curArtist = current_
+        ? (Q(current_->artist) == QStringLiteral("未知艺术家") ? QString() : Q(current_->artist).trimmed())
+        : streamInfo_.artist.trimmed();
+    const uint32_t trackDur = current_
+        ? static_cast<uint32_t>(current_->duration_ms)
+        : static_cast<uint32_t>(streamInfo_.durationMs > 0 ? streamInfo_.durationMs : duration() * 1000.0);
+
     lyric_core::LyricQuery q;
     q.loose = true;
-    q.duration_ms = current_ ? static_cast<uint32_t>(current_->duration_ms)
-                             : static_cast<uint32_t>(streamInfo_.durationMs > 0
-                                   ? streamInfo_.durationMs
-                                   : duration() * 1000.0);
+    q.duration_ms = trackDur;
     if (kw == lyricQuery().simplified()) {
-        if (current_) {
-            q.title = current_->title.empty() ? kw.toStdWString() : current_->title;
-            if (Q(current_->artist) != QStringLiteral("未知艺术家")) q.artist = current_->artist;
-        } else {
-            q.title = streamInfo_.title.toStdWString();
-            q.artist = streamInfo_.artist.toStdWString();
-        }
+        q.title = curTitle.isEmpty() ? kw.toStdWString() : curTitle.toStdWString();
+        if (!curArtist.isEmpty()) q.artist = curArtist.toStdWString();
     } else {
-        q.title = kw.toStdWString();
+        // 优先识别显式分隔符:「歌名 - 歌手」或「歌名 — 歌手」
+        QString parsedTitle = kw;
+        QString parsedArtist;
+        int sep = kw.indexOf(QStringLiteral(" - "));
+        int sepLen = 3;
+        if (sep < 0) { sep = kw.indexOf(QStringLiteral(" — ")); }
+        if (sep > 0 && sep + sepLen < kw.size()) {
+            parsedTitle = kw.left(sep).trimmed();
+            parsedArtist = kw.mid(sep + sepLen).trimmed();
+        } else if (!curArtist.isEmpty() && kw.endsWith(QLatin1Char(' ') + curArtist, Qt::CaseInsensitive) &&
+                   kw.size() > curArtist.size() + 1) {
+            // 用户只在默认「歌名 歌手」里改了歌名、保留了末尾歌手
+            parsedTitle = kw.left(kw.size() - curArtist.size() - 1).trimmed();
+            parsedArtist = curArtist;
+        }
+        q.title = parsedTitle.toStdWString();
+        if (!parsedArtist.isEmpty()) q.artist = parsedArtist.toStdWString();
+        // 用户改成了完全不同的歌名(例如搜翻唱 / Live 版)时,不要拿原曲时长去扣 -60 分
+        if (!curTitle.isEmpty() && !parsedTitle.contains(curTitle, Qt::CaseInsensitive) &&
+            !curTitle.contains(parsedTitle, Qt::CaseInsensitive)) {
+            q.duration_ms = 0;
+        }
     }
     g_searchGen.store(gen);
     lyricPrefetch_.clear();
@@ -2089,41 +2272,48 @@ void PlayerController::searchLyrics(const QString& keyword) {
     });
 }
 
-// 换用第 index 个候选:后台拉取后立即显示 (不写盘,要留住请点「保存到本地」)
+// 换用第 index 个候选:拉取后立即显示并自动记住本曲选择(切歌/重启不丢失;本地曲目也可额外点「存为 .lrc」)
 void PlayerController::useLyricCandidate(int index) {
     if ((!current_ && !streaming_) || index < 0 ||
         index >= static_cast<int>(lyricCandRaw_.size()))
         return;
     const lyric_core::LyricCandidate c = lyricCandRaw_[static_cast<size_t>(index)];
     const quint64 gen = ++lyricsGen_; // 自动查找的结果晚到也不会盖掉手选的
-    // 从本地歌词换到在线候选:记下本地版,面板里可以「用本地歌词」换回
+    const QString trackKey = currentLyricTrackKey();
+    const QString localPath = current_ ? Q(current_->file_path) : QString();
+    const QString srcName = LyricSourceName(c.source);
+    const QString detail = QString::fromStdWString(c.artist.empty() ? c.title : c.title + L" - " + c.artist);
+    // 从本地歌词换到在线候选:记下本地版,面板里可以「换回本地歌词」
     const QString curKind = lyricSource_.value(QStringLiteral("kind")).toString();
     if (lyricLocalText_.isEmpty() && (curKind == QLatin1String("file") || curKind == QLatin1String("embedded"))) {
         lyricLocalText_ = lyricText_;
         lyricLocalSource_ = lyricSource_;
     }
-    // 后台已经预取好了:立即换上,不用等网络
-    if (lyricPrefetch_.contains(index)) {
-        const LyricPayload p = lyricPrefetch_.value(index);
+    auto commitCandidate = [this, index, trackKey, localPath, srcName, detail](const LyricPayload& p) {
         lyricText_ = p.saved;
-        setLyricSource(QStringLiteral("online"), QStringLiteral("在线 · ") + LyricSourceName(c.source),
-                       QString::fromStdWString(c.artist.empty() ? c.title : c.title + L" - " + c.artist));
+        ClearKeepLocal(localPath);
+        SaveManualLyric(trackKey, p, srcName, detail);
+        setLyricSource(QStringLiteral("online"), QStringLiteral("在线 · ") + srcName, detail, QString(), true);
         applyLyricsText(p.lrc, false, p.durations, p.translations, p.words);
         updateLyricIndex();
         lyricPicked_ = index;
         lyricSearchNote_.clear();
         emit lyricSearchChanged();
+    };
+    // 后台已经预取好了:立即换上,不用等网络
+    if (lyricPrefetch_.contains(index)) {
+        commitCandidate(lyricPrefetch_.value(index));
         return;
     }
     const quint64 searchGen = lyricSearchGen_;
     QPointer<PlayerController> self(this);
-    QThreadPool::globalInstance()->start([self, gen, searchGen, index, c]() {
+    QThreadPool::globalInstance()->start([self, gen, searchGen, index, c, trackKey, localPath, srcName, detail]() {
         lyric_core::LyricProvider provider(LyricHttp());
         lyric_core::RawLyricDoc doc;
         lyric_core::ParsedLyrics parsed;
         const bool ok = provider.Fetch(c, doc, nullptr) && lyric_core::LyricManager::ParseDoc(doc, parsed);
         const LyricPayload p = ok ? ToPayload(parsed) : LyricPayload();
-        QMetaObject::invokeMethod(QCoreApplication::instance(), [self, gen, searchGen, index, c, ok, p]() {
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [self, gen, searchGen, index, ok, p, trackKey, localPath, srcName, detail]() {
             if (!self || self->lyricsGen_ != gen || self->lyricSearchGen_ != searchGen) return;
             if (!ok) {
                 self->lyricSearchNote_ = QStringLiteral("这份歌词拉取失败,换一个试试");
@@ -2131,8 +2321,9 @@ void PlayerController::useLyricCandidate(int index) {
                 return;
             }
             self->lyricText_ = p.saved;
-            self->setLyricSource(QStringLiteral("online"), QStringLiteral("在线 · ") + LyricSourceName(c.source),
-                                 QString::fromStdWString(c.artist.empty() ? c.title : c.title + L" - " + c.artist));
+            ClearKeepLocal(localPath);
+            SaveManualLyric(trackKey, p, srcName, detail);
+            self->setLyricSource(QStringLiteral("online"), QStringLiteral("在线 · ") + srcName, detail, QString(), true);
             self->applyLyricsText(p.lrc, false, p.durations, p.translations, p.words);
             self->updateLyricIndex();
             self->lyricPicked_ = index;
@@ -2146,7 +2337,8 @@ void PlayerController::useLyricCandidate(int index) {
 // 已有内容不同的同名歌词时先改名为 .lrc.bak,不直接覆盖
 bool PlayerController::saveLyrics() {
     if (!current_ || current_->is_cue_track || lyricText_.trimmed().isEmpty()) return false;
-    const QFileInfo audio(Q(current_->file_path));
+    const QString audioPath = Q(current_->file_path);
+    const QFileInfo audio(audioPath);
     const QString target = audio.path() + QLatin1Char('/') + audio.completeBaseName() + QStringLiteral(".lrc");
     const QByteArray data = QByteArrayLiteral("\xEF\xBB\xBF") + lyricText_.toUtf8();
     QFile old(target);
@@ -2156,7 +2348,11 @@ bool PlayerController::saveLyrics() {
         } else {
             old.close();
             QFile::remove(target + QStringLiteral(".bak"));
-            if (!QFile::rename(target, target + QStringLiteral(".bak"))) return false;
+            if (!QFile::rename(target, target + QStringLiteral(".bak"))) {
+                lyricSearchNote_ = QStringLiteral("保存失败:无法备份原有同名 .lrc 文件");
+                emit lyricSearchChanged();
+                return false;
+            }
         }
     }
     QSaveFile f(target);
@@ -2165,7 +2361,15 @@ bool PlayerController::saveLyrics() {
         emit lyricSearchChanged();
         return false;
     }
-    setLyricSource(QStringLiteral("file"), QStringLiteral("同名歌词文件"), QFileInfo(target).fileName(), target);
+    // 已有正式同名 .lrc,清掉临时覆盖缓存与 KeepLocal;若用户全局设了「内嵌优先」,记下本曲优先用这份 .lrc
+    ClearManualLyric(currentLyricTrackKey());
+    ClearKeepLocal(audioPath);
+    if (QSettings().value("player/lyricsSource", 0).toInt() == 1) SetPreferLrc(audioPath);
+    const QString fileName = QFileInfo(target).fileName();
+    setLyricSource(QStringLiteral("file"), QStringLiteral("同名歌词文件"), fileName, target, false);
+    lyricSearchNote_.clear();
+    emit lyricSearchChanged();
+    emit lyricsSaved(fileName);
     return true;
 }
 

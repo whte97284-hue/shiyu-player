@@ -783,7 +783,12 @@ Window {
     }
 
     // 播放失败:用同一个轻提示 (句首警示色圆点),不另起一套配色和位置
-    Connections { target: player; function onErrorChanged() { if (player.errorText.length) toast.showWarn(player.errorText) } }
+    Connections {
+        target: player
+        function onErrorChanged() { if (player.errorText.length) toast.showWarn(player.errorText) }
+        function onLyricsSaved(fileName) { Nav.toast("check", qsTr("已保存歌词：%1").arg(fileName)) }
+    }
+    Connections { target: online; function onWarn(text) { if (text.length) toast.showWarn(text) } }
 
     DecryptToast {
         z: 25

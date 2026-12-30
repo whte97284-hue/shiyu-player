@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <cwctype>
@@ -542,11 +543,56 @@ public:
         return out;
     }
 
+    // 从 sqlite_master 的 CREATE TABLE 语句里按列名查列下标 (忽略大小写)
+    int ColumnIndex(const std::string& table, const std::string& colName) const {
+        auto it = schemas_.find(table);
+        if (it == schemas_.end()) return -1;
+        const std::string& sql = it->second;
+        const size_t lp = sql.find('(');
+        const size_t rp = sql.rfind(')');
+        if (lp == std::string::npos || rp == std::string::npos || rp <= lp) return -1;
+        std::string want = colName;
+        for (char& c : want) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+        int idx = 0;
+        int depth = 0;
+        size_t start = lp + 1;
+        for (size_t i = lp + 1; i <= rp; ++i) {
+            const char ch = (i < rp) ? sql[i] : ',';
+            if (ch == '(') { ++depth; continue; }
+            if (ch == ')') { if (depth > 0) --depth; continue; }
+            if (ch == ',' && depth == 0) {
+                size_t a = start, b = i;
+                while (a < b && std::isspace(static_cast<unsigned char>(sql[a]))) ++a;
+                while (b > a && std::isspace(static_cast<unsigned char>(sql[b - 1]))) --b;
+                if (a < b) {
+                    // 取第一个标识符作为列名(去掉反引号/双引号/方括号)
+                    size_t e = a;
+                    if (sql[a] == '`' || sql[a] == '"' || sql[a] == '[') {
+                        const char close = (sql[a] == '[') ? ']' : sql[a];
+                        ++a;
+                        e = sql.find(close, a);
+                        if (e == std::string::npos || e > b) e = b;
+                    } else {
+                        while (e < b && !std::isspace(static_cast<unsigned char>(sql[e])) && sql[e] != '(') ++e;
+                    }
+                    std::string name = sql.substr(a, e - a);
+                    for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (name == want) return idx;
+                    ++idx;
+                }
+                start = i + 1;
+            }
+        }
+        return -1;
+    }
+
 private:
     std::vector<uint8_t> buf_;
     int ps_ = 0;
     int pages_ = 0;
     std::map<std::string, uint32_t> tables_;
+    std::map<std::string, std::string> schemas_;
 
     const uint8_t* Page(uint32_t n) const {
         if (n == 0 || n > static_cast<uint32_t>(pages_)) return nullptr;
@@ -655,7 +701,10 @@ private:
                         // rootpage 是数值列,ParseRecord 里被丢掉了;这里从原始 payload 重取
                         // 简化:用第 4 个字段的位置推算不可靠,改为按类型重新解析一次
                         uint64_t root = 0;
-                        if (ParseRootPage(payload, root)) tables_[vals[1]] = static_cast<uint32_t>(root);
+                        if (ParseRootPage(payload, root)) {
+                            tables_[vals[1]] = static_cast<uint32_t>(root);
+                            if (vals.size() >= 5 && !vals[4].empty()) schemas_[vals[1]] = vals[4];
+                        }
                     }
                 }
             }
@@ -782,26 +831,70 @@ bool DecryptDbBuffer(std::vector<uint8_t>& buf) {
 struct EkeyTable {
     std::unordered_map<std::string, std::string> map;
     bool loaded = false;
+    std::wstring loadedPath;
+    uint64_t loadedSize = 0;
+    std::filesystem::file_time_type loadedMtime{};
     std::mutex mtx;
+
+    static std::string ToLowerHex(const std::string& s) {
+        std::string out = s;
+        for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return out;
+    }
+    static bool IsHex32(const std::string& s) {
+        if (s.size() != 32) return false;
+        for (unsigned char c : s) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+        }
+        return true;
+    }
 
     bool Load(const std::wstring& dbPath) {
         std::lock_guard<std::mutex> lk(mtx);
-        if (loaded) return true;
+        std::error_code ec;
+        const auto curSize = std::filesystem::file_size(dbPath, ec);
+        const auto curMtime = std::filesystem::last_write_time(dbPath, ec);
+        // 仅当同一数据库文件且大小/修改时间均未变化时复用内存缓存;酷狗新播过歌后会自动热重载
+        if (loaded && loadedPath == dbPath && !ec && curSize == loadedSize && curMtime == loadedMtime) return true;
+
         platform::ReadOnlyFile f;
-        if (!f.Open(dbPath, true) || f.Size() == 0 || f.Size() > (256u << 20)) return false;
+        if (!f.Open(dbPath, true) || f.Size() == 0 || f.Size() > (256u << 20)) return loaded;
         std::vector<uint8_t> buf(static_cast<size_t>(f.Size()));
-        if (f.ReadAt(0, buf.data(), buf.size()) != buf.size()) return false;
-        if (!DecryptDbBuffer(buf)) return false;
+        if (f.ReadAt(0, buf.data(), buf.size()) != buf.size()) return loaded;
+        if (!DecryptDbBuffer(buf)) return loaded;
         MiniSqlite db;
-        if (!db.Load(buf)) return false;
+        if (!db.Load(buf)) return loaded;
+
+        // 优先从建表 SQL 按列名定位 EncryptionKeyId / EncryptionKey (兼容酷狗不同版本表结构变化:老版 23/24 列,新版 29/30 列)
+        const int idCol = db.ColumnIndex("ShareFileItems", "EncryptionKeyId");
+        const int keyCol = db.ColumnIndex("ShareFileItems", "EncryptionKey");
+        std::unordered_map<std::string, std::string> nextMap;
         auto rows = db.Rows("ShareFileItems");
         for (auto& r : rows) {
-            if (r.size() <= 24) continue;
-            const std::string& h = r[23];
-            const std::string& k = r[24];
-            if (h.size() == 32 && k.size() > 200) map[h] = k;
+            bool hit = false;
+            if (idCol >= 0 && keyCol >= 0 && static_cast<size_t>(std::max(idCol, keyCol)) < r.size()) {
+                const std::string& h = r[static_cast<size_t>(idCol)];
+                const std::string& k = r[static_cast<size_t>(keyCol)];
+                if (IsHex32(h) && k.size() > 200) {
+                    nextMap[ToLowerHex(h)] = k;
+                    hit = true;
+                }
+            }
+            if (!hit) {
+                // 兜底:按特征扫描相邻的 (32位 hex hash, >200 字节 ekey) 列对
+                for (size_t i = 0; i + 1 < r.size(); ++i) {
+                    if (IsHex32(r[i]) && r[i + 1].size() > 200) {
+                        nextMap[ToLowerHex(r[i])] = r[i + 1];
+                        break;
+                    }
+                }
+            }
         }
+        map.swap(nextMap);
         loaded = true;
+        loadedPath = dbPath;
+        loadedSize = curSize;
+        loadedMtime = curMtime;
         return true;
     }
 };
@@ -953,7 +1046,7 @@ KggResult KggDecryptor::Decrypt(const std::wstring& src, const std::wstring& out
         r.detail = "audio hash 长度异常";
         return r;
     }
-    const std::string hash(reinterpret_cast<const char*>(head.data() + 0x48), hashLen);
+    const std::string hash = EkeyTable::ToLowerHex(std::string(reinterpret_cast<const char*>(head.data() + 0x48), hashLen));
 
     const std::wstring db = dbPath.empty() ? FindDatabase() : dbPath;
     if (db.empty()) {
